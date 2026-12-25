@@ -160,8 +160,8 @@ template <int World, int Rank>
 __device__ Vec reduceLocal(Vec value, T* buffer, int token, int dim,
                            int packedIdx) {
   Vec remote[World];
-  ar::utils::waitOneshotRemoteRanks<World, Rank, T, float4, 8>(
-      remote, buffer, token, dim, packedIdx);
+  ar::utils::waitOneshotRanks<World, T, float4, 8>(remote, buffer, token, dim,
+                                                   packedIdx);
   return ar::utils::reduceOneshotDeterministic<World, Rank, T, float4, 8>(
       remote, value);
 }

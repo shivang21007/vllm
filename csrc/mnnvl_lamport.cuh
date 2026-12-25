@@ -376,31 +376,27 @@ inline __device__ bool isLamportDirty(
   return dirty;
 }
 
-template <int Rank, uint8_t WorldSize, uint8_t LocalRank, typename T,
-          typename PackedType, int kELTS_PER_THREAD>
-inline __device__ bool pollOneshotRemoteRank(
-    PackedVec<PackedType, T>* remoteValues, T* stagePtrLocal, int token,
-    int tokenDim, int packedIdx) {
-  if constexpr (Rank == LocalRank) {
-    return true;
-  } else {
-    auto loaded = loadPackedVolatile<PackedType>(
-        &stagePtrLocal[token * tokenDim * WorldSize + Rank * tokenDim +
-                       packedIdx * kELTS_PER_THREAD]);
-    remoteValues[Rank].packed = loaded.packed;
-    return !isLamportDirty(loaded);
-  }
+template <int Rank, uint8_t WorldSize, typename T, typename PackedType,
+          int kELTS_PER_THREAD>
+inline __device__ bool pollOneshotRank(PackedVec<PackedType, T>* rankValues,
+                                       T* stagePtrLocal, int token,
+                                       int tokenDim, int packedIdx) {
+  auto loaded = loadPackedVolatile<PackedType>(
+      &stagePtrLocal[token * tokenDim * WorldSize + Rank * tokenDim +
+                     packedIdx * kELTS_PER_THREAD]);
+  rankValues[Rank].packed = loaded.packed;
+  return !isLamportDirty(loaded);
 }
 
-template <uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
+template <uint8_t WorldSize, typename T, typename PackedType,
           int kELTS_PER_THREAD, int... Ranks>
-inline __device__ bool pollOneshotRemoteRanks(
-    PackedVec<PackedType, T>* remoteValues, T* stagePtrLocal, int token,
-    int tokenDim, int packedIdx, std::integer_sequence<int, Ranks...>) {
+inline __device__ bool pollOneshotRanks(PackedVec<PackedType, T>* rankValues,
+                                        T* stagePtrLocal, int token,
+                                        int tokenDim, int packedIdx,
+                                        std::integer_sequence<int, Ranks...>) {
   bool valid = true;
-  ((valid &= pollOneshotRemoteRank<Ranks, WorldSize, LocalRank, T, PackedType,
-                                   kELTS_PER_THREAD>(
-        remoteValues, stagePtrLocal, token, tokenDim, packedIdx)),
+  ((valid &= pollOneshotRank<Ranks, WorldSize, T, PackedType, kELTS_PER_THREAD>(
+        rankValues, stagePtrLocal, token, tokenDim, packedIdx)),
    ...);
   return valid;
 }
@@ -440,18 +436,19 @@ inline __device__ void accumulateOneshotRanks(
    ...);
 }
 
-// Polls every peer each iteration rather than waiting on them in turn.
-template <uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
+// Polls every rank each iteration rather than waiting on them in turn. The
+// local rank's own multicast copy must also land before its stage can be
+// cleared.
+template <uint8_t WorldSize, typename T, typename PackedType,
           int kELTS_PER_THREAD>
-inline __device__ void waitOneshotRemoteRanks(
-    PackedVec<PackedType, T>* remoteValues, T* stagePtrLocal, int token,
-    int tokenDim, int packedIdx) {
-  static_assert(LocalRank < WorldSize);
+inline __device__ void waitOneshotRanks(PackedVec<PackedType, T>* rankValues,
+                                        T* stagePtrLocal, int token,
+                                        int tokenDim, int packedIdx) {
   while (1) {
-    bool const valid = pollOneshotRemoteRanks<WorldSize, LocalRank, T,
-                                              PackedType, kELTS_PER_THREAD>(
-        remoteValues, stagePtrLocal, token, tokenDim, packedIdx,
-        std::make_integer_sequence<int, WorldSize>{});
+    bool const valid =
+        pollOneshotRanks<WorldSize, T, PackedType, kELTS_PER_THREAD>(
+            rankValues, stagePtrLocal, token, tokenDim, packedIdx,
+            std::make_integer_sequence<int, WorldSize>{});
     if (valid) {
       break;
     }
