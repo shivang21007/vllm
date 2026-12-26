@@ -290,9 +290,19 @@ class HYV3ToolParser(ToolParser):
         self.arg_value_start_token: str = f"<arg_value{self.suffix}>"
         self.arg_value_end_token: str = f"</arg_value{self.suffix}>"
 
+        # Tags inside a closed argument value are text, not the end of the call.
+        value_start = self.arg_value_start_token
+        value_regex = rf"{value_start}(?:[^<]++|(?!{value_start})<)*?"
         self.tool_call_regex = re.compile(
             rf"{self.tool_call_start_token}(.*?){self.tool_sep_token}"
-            rf"(.*?){self.tool_call_end_token}",
+            rf"((?>{value_regex}{self.arg_value_end_token}|.)*?)"
+            rf"{self.tool_call_end_token}",
+            re.DOTALL,
+        )
+        # While streaming, a value that is still open may be closed later.
+        self.tool_call_end_regex = re.compile(
+            rf"(?>{value_regex}(?:{self.arg_value_end_token}|\Z)|.)*?"
+            rf"({self.tool_call_end_token})",
             re.DOTALL,
         )
 
@@ -333,18 +343,11 @@ class HYV3ToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> list[ToolCall]:
         try:
-            function_call_tuples = []
             # start_token{name}sep_token{args}end_token...
-            function_calls = self.tool_call_regex.findall(model_output)
-            if function_calls:
-                function_call_tuples.extend(function_calls)
-                remaining = model_output.split(self.tool_call_end_token)[-1]
-                function_calls = self.tool_call_portion_regex.findall(remaining)
-                function_call_tuples += function_calls
-            else:
-                function_calls = self.tool_call_portion_regex.findall(model_output)
-                if function_calls:
-                    function_call_tuples.extend(function_calls)
+            matches = list(self.tool_call_regex.finditer(model_output))
+            function_call_tuples = [match.groups() for match in matches]
+            remaining = model_output[matches[-1].end() :] if matches else model_output
+            function_call_tuples += self.tool_call_portion_regex.findall(remaining)
             tool_calls = []
             for match in function_call_tuples:
                 function_name, function_args = match
@@ -424,20 +427,10 @@ class HYV3ToolParser(ToolParser):
 
         # Encountered tool_calls start tag; extract preceding content and buffer
         content_delta: str | None = None
-        if self.tool_calls_start_token in delta_text:
-            text_parts = delta_text.split(self.tool_calls_start_token)
-            self._buffer += text_parts[-1]
-            content_delta = text_parts[0] or None
-        else:
-            self._buffer += delta_text
-
-        # Encountered finish, extract valid arguments
-        if (
-            current_text.find(self.tool_call_end_token + self.tool_calls_end_token)
-            != -1
-            and self._buffer.find(self.tool_call_end_token) == -1
-        ):
-            self._buffer += self.tool_call_end_token + self.tool_calls_end_token
+        if self.tool_calls_start_token_id not in previous_token_ids:
+            content, _, delta_text = delta_text.partition(self.tool_calls_start_token)
+            content_delta = content or None
+        self._buffer += delta_text
 
         cur_text = self._buffer
 
@@ -504,10 +497,15 @@ class HYV3ToolParser(ToolParser):
             ]
         )
 
+    def _find_call_end(self, text: str, start: int = 0) -> int:
+        """Index of the end tag that closes the call at `start`, or -1."""
+        match = self.tool_call_end_regex.match(text, start)
+        return match.start(1) if match else -1
+
     def _drain_calls(self, request: ChatCompletionRequest) -> list[DeltaToolCall]:
         deltas: list[DeltaToolCall] = []
         while (start_idx := self._buffer.find(self.tool_call_start_token)) != -1:
-            end_idx = self._buffer.find(self.tool_call_end_token, start_idx)
+            end_idx = self._find_call_end(self._buffer, start_idx)
             if end_idx == -1:
                 break
             end_idx += len(self.tool_call_end_token)
@@ -549,10 +547,10 @@ class HYV3ToolParser(ToolParser):
         produces incompatible prefixes (e.g. `""}` vs `"Hello"}`).
         """
         buf = self._buffer
-        is_complete = self.tool_call_end_token in buf
+        end_idx = self._find_call_end(buf)
+        is_complete = end_idx != -1
 
         if is_complete:
-            end_idx = buf.find(self.tool_call_end_token)
             args_text = buf[:end_idx]
             remaining = buf[end_idx + len(self.tool_call_end_token) :]
         else:

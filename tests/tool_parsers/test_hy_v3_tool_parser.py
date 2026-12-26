@@ -275,6 +275,32 @@ class TestHYV3ExtractToolCallsStreaming:
         assert json.loads(tc[0]["arguments"]) == {}
 
 
+@pytest.mark.parametrize(
+    "tags", ["</tool_call>", "</tool_call></tool_calls>", "<tool_calls>"]
+)
+def test_tags_inside_argument_value(
+    hy_v3_tokenizer, hy_v3_tool_parser, mock_request, tags
+):
+    """Tags quoted in an argument are text, in this call and for the next one."""
+    cities = [f"before {tags} after", "Hangzhou"]
+    out = "".join(
+        f"<tool_call>get_weather<tool_sep><arg_key>city</arg_key><arg_value>{city}</arg_value></tool_call>"
+        for city in cities
+    )
+    out = f"<tool_calls>{out}</tool_calls>"
+
+    r = hy_v3_tool_parser.extract_tool_calls(out, request=mock_request)
+    assert [json.loads(c.function.arguments)["city"] for c in r.tool_calls] == cities
+
+    tokens = [hy_v3_tokenizer.decode([i]) for i in hy_v3_tokenizer.encode(out)]
+    for deltas in ([out], tokens):
+        parser = HYV3ToolParser(hy_v3_tokenizer)
+        tc = _collect_streaming_tool_calls(
+            _simulate_streaming(parser, deltas, mock_request)
+        )
+        assert [json.loads(c["arguments"])["city"] for c in tc] == cities
+
+
 def _malformed_properties_request(properties) -> ChatCompletionRequest:
     request = Mock(spec=ChatCompletionRequest)
     request.tools = [
